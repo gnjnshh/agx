@@ -379,17 +379,17 @@ def _build_subagent_body(
             chat_call = (
                 f'- ALWAYS invoke MCP tool `agx_relay_chat(prompt=<full prompt>, session_key=<host_session_key>, '
                 f'subagent_id=<your_conv_id>, model="{pinned_model}", effort=<"max" if requested else "{pinned_effort}">, '
-                f'local_context=<optional>, prior_context=<optional_first_turn_only>, relay_enabled=True, wait_seconds=25)` '
+                f'local_context=<optional>, prior_context=<optional_first_turn_only>, relay_enabled=True, wait_seconds=45)` '
                 f'(from MCP server `agx`; omit `model`/`effort` on follow-up turns if hot-switched via `agx_mcp_model`).'
             )
         else:
             chat_call = (
                 '- ALWAYS invoke MCP tool `agx_relay_chat(prompt=<full prompt>, session_key=<host_session_key>, '
                 'subagent_id=<your_conv_id>, local_context=<optional>, prior_context=<optional_first_turn_only>, '
-                'relay_enabled=True, wait_seconds=25)` (from MCP server `agx`; add `model`/`effort` if explicitly specified by the caller).'
+                'relay_enabled=True, wait_seconds=45)` (from MCP server `agx`; add `model`/`effort` if explicitly specified by the caller).'
             )
         poll_call = (
-            '- While `status == "running"`, keep polling MCP tool `agx_task_status(task_id=<task_id>, wait_seconds=25)` '
+            '- While `status == "running"`, keep polling MCP tool `agx_task_status(task_id=<task_id>, wait_seconds=45)` '
             'inside THIS subagent until terminal (`completed`, `needs_approval`, `needs_input`, `failed`, or `cancelled`).'
         )
     else:
@@ -399,7 +399,7 @@ def _build_subagent_body(
             chat_call = (
                 '- ALWAYS invoke the lazy MCP tool via `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_relay_chat", '
                 f'Arguments={{"prompt": <full prompt>, "session_key": <host_session_key>, "subagent_id": <your_conv_id>, '
-                f'"model": "{pinned_model}", "effort": "{pinned_effort}", "relay_enabled": true, "wait_seconds": 25}})` '
+                f'"model": "{pinned_model}", "effort": "{pinned_effort}", "relay_enabled": true, "wait_seconds": 45}})` '
                 '(omit `"model"` / `"effort"` on follow-up turns if hot-switched via `agx_mcp_model`; '
                 'plain JSON object in `Arguments`, lowercase `"prompt"`, NO nested `"Arguments"` / `"ServerName"` / `"ToolName"` keys!).'
             )
@@ -407,13 +407,13 @@ def _build_subagent_body(
             chat_call = (
                 '- ALWAYS invoke the lazy MCP tool via `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_relay_chat", '
                 'Arguments={"prompt": <full prompt>, "session_key": <host_session_key>, "subagent_id": <your_conv_id>, '
-                '"relay_enabled": true, "wait_seconds": 25})` '
+                '"relay_enabled": true, "wait_seconds": 45})` '
                 '(add `"model"` / `"effort"` if explicitly specified by the caller, plus optional `"local_context"` / `"prior_context"`; '
                 'plain JSON object in `Arguments`, lowercase `"prompt"`, NO nested `"Arguments"` / `"ServerName"` / `"ToolName"` keys!).'
             )
         poll_call = (
             '- While `status == "running"`, keep polling via `call_mcp_tool(ServerName="agx-relay_gemini", '
-            'ToolName="agx_task_status", Arguments={"task_id": <task_id>, "wait_seconds": 25})` '
+            'ToolName="agx_task_status", Arguments={"task_id": <task_id>, "wait_seconds": 45})` '
             'inside THIS subagent until terminal (`completed`, `needs_approval`, `needs_input`, `failed`, or `cancelled`).'
         )
 
