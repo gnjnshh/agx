@@ -6441,7 +6441,7 @@ def stream_gemini_turn(
                 import interactive_support as _isup
 
                 poll_budget = (
-                    float(min(max(30, eff_stream_to), 600))
+                    float(min(max(30, eff_stream_to), 600, stall_timeout) if stall_timeout is not None else min(max(30, eff_stream_to), 600))
                     if (http_status == "200" and not timed_out)
                     else 0.0
                 )
@@ -7060,7 +7060,7 @@ def stream_gemini_turn(
             import interactive_support as _isup
 
             poll_budget = (
-                float(min(max(30, eff_stream_to), 600))
+                float(min(max(30, eff_stream_to), 600, stall_timeout) if stall_timeout is not None else min(max(30, eff_stream_to), 600))
                 if (collected_items and not timed_out)
                 else 0.0
             )
@@ -9421,10 +9421,14 @@ def cmd_chat(args: argparse.Namespace) -> int:
             return rc
         if summary.get("conversationId"):
             args.conversation_id = str(summary["conversationId"])
-        if summary.get("requestId"):
-            args.parent_request_id = str(summary["requestId"])
-        if summary.get("responseId"):
-            args.parent_response_id = str(summary["responseId"])
+        if summary.get("_turn_promoted"):
+            args.parent_request_id = str(summary.get("requestId") or "")
+            args.parent_response_id = str(summary.get("responseId") or "")
+        else:
+            if summary.get("requestId"):
+                args.parent_request_id = str(summary["requestId"])
+            if summary.get("responseId"):
+                args.parent_response_id = str(summary["responseId"])
         args.cont = False
         cur_prompt = chosen_reply
         cur_attachments = None
@@ -9845,10 +9849,14 @@ class ReplSession:
             self.last_prompts = list(summary.get("interactive_prompts") or [])
         if not result_out.get("interrupted") and isinstance(summary, dict) and summary.get("conversationId"):
             self.conv_id = str(summary["conversationId"])
-            if summary.get("requestId"):
-                self.parent_req_id = str(summary["requestId"])
-            if summary.get("responseId"):
-                self.parent_resp_id = str(summary["responseId"])
+            if summary.get("_turn_promoted"):
+                self.parent_req_id = str(summary.get("requestId") or "")
+                self.parent_resp_id = str(summary.get("responseId") or "")
+            else:
+                if summary.get("requestId"):
+                    self.parent_req_id = str(summary["requestId"])
+                if summary.get("responseId"):
+                    self.parent_resp_id = str(summary["responseId"])
 
         status_flag = "interrupted" if result_out.get("interrupted") else ("ok" if rc == 0 else "error")
         self.turns.append({

@@ -609,6 +609,57 @@ def fetch_conversation_turns(
     return parsed_turns
 
 
+def _turn_has_done_payload(turn: dict[str, Any], *, require_hydrated_widget: bool = False) -> bool:
+    txt = str(turn.get("assistant_text") or "").strip()
+    if txt and (not require_hydrated_widget or not _has_unhydrated_generate_widget(txt)):
+        return True
+    return bool(has_blocking_prompt(turn.get("interactive_prompts") or []))
+
+
+def _select_hydration_turn(
+    turns: list[dict[str, Any]],
+    want_req: str,
+    want_resp: str,
+    *,
+    allow_fallback_latest: bool,
+    require_hydrated_widget_for_promotion: bool = False,
+) -> tuple[dict[str, Any] | None, bool, list[dict[str, Any]]]:
+    """定位待水合轮次；若匹配的轮次为空且紧随其后存在 Remy 异步追加的无用户输入轮次（user_text == ""），则提升至最新完成轮次。"""
+    matched_idx = -1
+    if want_resp:
+        for idx in range(len(turns) - 1, -1, -1):
+            if turns[idx].get("responseId") == want_resp:
+                matched_idx = idx
+                break
+    if matched_idx < 0 and want_req:
+        for idx in range(len(turns) - 1, -1, -1):
+            if turns[idx].get("requestId") == want_req:
+                matched_idx = idx
+                break
+
+    if matched_idx < 0:
+        if allow_fallback_latest and turns:
+            return turns[-1], False, [turns[-1]]
+        return None, False, []
+
+    base_turn = turns[matched_idx]
+    if _turn_has_done_payload(base_turn):
+        return base_turn, False, [base_turn]
+
+    unsolicited_chain: list[dict[str, Any]] = []
+    promoted_idx = -1
+    for cand_t in turns[matched_idx + 1:]:
+        if str(cand_t.get("user_text") or "").strip():
+            break
+        unsolicited_chain.append(cand_t)
+        if _turn_has_done_payload(cand_t, require_hydrated_widget=require_hydrated_widget_for_promotion):
+            promoted_idx = len(unsolicited_chain) - 1
+
+    if promoted_idx >= 0:
+        return unsolicited_chain[promoted_idx], True, [base_turn, *unsolicited_chain[: promoted_idx + 1]]
+    return base_turn, False, [base_turn, *unsolicited_chain]
+
+
 def hydrate_summary_interactive_prompts(
     summary: dict[str, Any],
     state: dict[str, Any],
@@ -639,70 +690,82 @@ def hydrate_summary_interactive_prompts(
         want_resp = str(summary.get("responseId") or "")
         want_req = str(summary.get("requestId") or "")
         phases = list(summary.get("phases") or [])
+        pollable_terminal_phases = ga.TERMINAL_PHASES - {"HANDED_OFF"}
         stream_cut_midflight = bool(
             wait_for_completion_seconds > 0
             and not raw_text.strip()
             and not summary.get("errors")
             and (want_req or want_resp)
             and phases
-            and phases[-1] not in ga.TERMINAL_PHASES
+            and phases[-1] not in pollable_terminal_phases
         )
         poll_deadline = time.monotonic() + (float(wait_for_completion_seconds) if stream_cut_midflight else 0.0)
         turns: list[dict[str, Any]] = []
         target_turn: dict[str, Any] | None = None
+        promoted = False
 
         while True:
             try:
-                turns = fetch_conversation_turns(cid, state, cookie_str, limit=max(3, history_limit), timeout=15)
+                turns = fetch_conversation_turns(cid, state, cookie_str, limit=max(8, history_limit), timeout=15)
             except Exception:  # noqa: BLE001
                 turns = []
 
-            target_turn = None
-            for cand_t in reversed(turns):
-                if want_resp and cand_t.get("responseId") == want_resp:
-                    target_turn = cand_t
-                    break
-                if want_req and cand_t.get("requestId") == want_req:
-                    target_turn = cand_t
-                    break
-            if target_turn is None and turns and not stream_cut_midflight:
-                target_turn = turns[-1]
+            target_turn, promoted, related_turns = _select_hydration_turn(
+                turns,
+                want_req,
+                want_resp,
+                allow_fallback_latest=not stream_cut_midflight,
+                require_hydrated_widget_for_promotion=stream_cut_midflight,
+            )
 
             if target_turn is not None:
-                t_thoughts = [str(x) for x in (target_turn.get("thoughts") or []) if x]
-                if t_thoughts:
-                    cur_th = list(summary.get("thoughts") or [])
-                    for th in t_thoughts:
-                        if th not in cur_th:
-                            cur_th.append(th)
+                cur_th = list(summary.get("thoughts") or [])
+                thoughts_added = False
+                for rel_t in related_turns:
+                    for th in (rel_t.get("thoughts") or []):
+                        th_s = str(th) if th else ""
+                        if th_s and th_s not in cur_th:
+                            cur_th.append(th_s)
+                            thoughts_added = True
+                if thoughts_added:
                     summary["thoughts"] = cur_th
-                    if on_frame is not None and stream_cut_midflight:
-                        try:
-                            on_frame(
-                                {
-                                    "conversationId": cid,
-                                    "requestId": str(target_turn.get("requestId") or want_req),
-                                    "responseId": str(target_turn.get("responseId") or want_resp),
-                                    "thoughts": cur_th,
-                                    "thought_headers": [],
-                                    "status_updates": [],
-                                    "text": str(target_turn.get("assistant_text") or ""),
-                                    "phase": "COMPLETED" if target_turn.get("assistant_text") else "STREAMING",
-                                    "errors": [],
-                                    "modelAttributionName": "",
-                                    "resolvedModeCategory": "",
-                                },
-                                {},
-                            )
-                        except Exception:  # noqa: BLE001
-                            pass
 
-                has_done_payload = bool(
-                    (target_turn.get("assistant_text") or "").strip()
-                    or has_blocking_prompt(target_turn.get("interactive_prompts") or [])
+                has_done_payload = _turn_has_done_payload(
+                    target_turn,
+                    require_hydrated_widget=(stream_cut_midflight and promoted),
                 )
+                # 仅在已完成（或非 HANDED_OFF 常规流中断时的增量思考）才触发 on_frame，
+                # 避免 HANDED_OFF 空轮次轮询期间提前提交网关 SSE 响应头并阻断账号故障切换。
+                emit_frame = bool(
+                    on_frame is not None
+                    and stream_cut_midflight
+                    and (has_done_payload or (thoughts_added and phases[-1] != "HANDED_OFF"))
+                )
+                if emit_frame:
+                    frame_req = str(target_turn.get("requestId") or ("" if promoted else want_req))
+                    frame_resp = str(target_turn.get("responseId") or ("" if promoted else want_resp))
+                    try:
+                        on_frame(
+                            {
+                                "conversationId": cid,
+                                "requestId": frame_req,
+                                "responseId": frame_resp,
+                                "thoughts": cur_th,
+                                "thought_headers": [],
+                                "status_updates": [],
+                                "text": str(target_turn.get("assistant_text") or "") if has_done_payload else "",
+                                "phase": "COMPLETED" if has_done_payload else "STREAMING",
+                                "errors": [],
+                                "modelAttributionName": "",
+                                "resolvedModeCategory": "",
+                            },
+                            {},
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+
                 if not stream_cut_midflight or has_done_payload:
-                    if stream_cut_midflight and has_done_payload and (not phases or phases[-1] not in ga.TERMINAL_PHASES):
+                    if stream_cut_midflight and has_done_payload and (not phases or phases[-1] not in pollable_terminal_phases):
                         phases.append("COMPLETED")
                         summary["phases"] = phases
                     break
@@ -732,17 +795,26 @@ def hydrate_summary_interactive_prompts(
                     summary["display_text"] = d_txt
                     if more_xml and not any(p.get("kind") == "elicitations" for p in summary["interactive_prompts"]):
                         summary["interactive_prompts"].extend(more_xml)
-            if target_turn.get("requestId") and not summary.get("requestId"):
-                summary["requestId"] = str(target_turn["requestId"])
-            if target_turn.get("responseId") and not summary.get("responseId"):
-                summary["responseId"] = str(target_turn["responseId"])
+            if promoted:
+                summary["requestId"] = str(target_turn.get("requestId") or "")
+                summary["responseId"] = str(target_turn.get("responseId") or "")
+                summary["_turn_promoted"] = True
+            else:
+                if target_turn.get("requestId") and not summary.get("requestId"):
+                    summary["requestId"] = str(target_turn["requestId"])
+                if target_turn.get("responseId") and not summary.get("responseId"):
+                    summary["responseId"] = str(target_turn["responseId"])
             if persist_conversation and cid and (summary.get("requestId") or summary.get("responseId")):
                 last_conv = dict(state.get("last_conversation") or {})
                 last_conv["conversationId"] = cid
                 if summary.get("requestId"):
                     last_conv["parentRequestId"] = str(summary["requestId"])
+                elif promoted:
+                    last_conv["parentRequestId"] = ""
                 if summary.get("responseId"):
                     last_conv["parentResponseId"] = str(summary["responseId"])
+                elif promoted:
+                    last_conv["parentResponseId"] = ""
                 state["last_conversation"] = last_conv
                 ga._persist_state_for_target(state, update_last_conversation=last_conv)
 

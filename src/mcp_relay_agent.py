@@ -389,8 +389,13 @@ def _build_subagent_body(
                 'relay_enabled=True, wait_seconds=45)` (from MCP server `agx`; add `model`/`effort` if explicitly specified by the caller).'
             )
         poll_call = (
-            '- While `status == "running"`, keep polling MCP tool `agx_task_status(task_id=<task_id>, wait_seconds=45)` '
+            '- While `status == "running"`, keep polling MCP tool `agx_task_status(task_id=<task_id>, wait_seconds=45, max_text_chars=60000)` '
             'inside THIS subagent until terminal (`completed`, `needs_approval`, `needs_input`, `failed`, or `cancelled`).'
+        )
+        guardrail_rules = (
+            '- **Truncation Recovery**: If `agx_relay_chat` or `agx_task_status` returns `text_truncated: true`, immediately retrieve the full reply locally via `agx_task_status(task_id=<task_id>, wait_seconds=0, max_text_chars=60000)` — **NEVER** re-send `agx_relay_chat` and **NEVER** call `agx_conversation_read` to recover truncated output from the current task.\n'
+            '   - **No Cancel-and-Resend**: If `agx_relay_chat` returns an error saying a previous task (`gt_...`) is still running, **NEVER** call `agx_task_cancel` unless the caller explicitly asked to cancel. Instead, poll `agx_task_status(task_id=<prev_tid>, wait_seconds=45, max_text_chars=60000)` until terminal and return its verified `relay_receipt` and `display_text`.\n'
+            '   - **Remy Async Preamble / `agx_conversation_read`**: If Gemini Web (`remy`) finishes a turn (`status == "completed"`) with a short status preamble ("working on it / I\'ll share shortly"), return the exact verified `relay_receipt` and verbatim preamble to the Main Agent. Only if explicitly asked to read an already-finished remote turn via `agx_conversation_read`, ALWAYS pass `max_chars_per_turn=60000` and preserve the existing `task_id` receipt rather than cancelling or re-sending.'
         )
     else:
         server_name = "agx-relay_gemini"
@@ -413,8 +418,13 @@ def _build_subagent_body(
             )
         poll_call = (
             '- While `status == "running"`, keep polling via `call_mcp_tool(ServerName="agx-relay_gemini", '
-            'ToolName="agx_task_status", Arguments={"task_id": <task_id>, "wait_seconds": 45})` '
+            'ToolName="agx_task_status", Arguments={"task_id": <task_id>, "wait_seconds": 45, "max_text_chars": 60000})` '
             'inside THIS subagent until terminal (`completed`, `needs_approval`, `needs_input`, `failed`, or `cancelled`).'
+        )
+        guardrail_rules = (
+            '- **Truncation Recovery**: If `agx_relay_chat` or `agx_task_status` returns `text_truncated: true`, immediately retrieve the full reply locally via `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_task_status", Arguments={"task_id": <task_id>, "wait_seconds": 0, "max_text_chars": 60000})` — **NEVER** re-send `agx_relay_chat` and **NEVER** call `agx_conversation_read` to recover truncated output from the current task.\n'
+            '   - **No Cancel-and-Resend**: If `agx_relay_chat` returns an error saying a previous task (`gt_...`) is still running, **NEVER** call `agx_task_cancel` unless the caller explicitly asked to cancel. Instead, poll `call_mcp_tool(ServerName="agx-relay_gemini", ToolName="agx_task_status", Arguments={"task_id": <prev_tid>, "wait_seconds": 45, "max_text_chars": 60000})` until terminal and return its verified `relay_receipt` and `display_text`.\n'
+            '   - **Remy Async Preamble / `agx_conversation_read`**: If Gemini Web (`remy`) finishes a turn (`status == "completed"`) with a short status preamble ("working on it / I\'ll share shortly"), return the exact verified `relay_receipt` and verbatim preamble to the Main Agent. Only if explicitly asked to read an already-finished remote turn via `agx_conversation_read`, ALWAYS pass `Arguments={"conversation": <c_xxx>, "max_chars_per_turn": 60000}` and preserve the existing `task_id` receipt rather than cancelling or re-sending.'
         )
 
     return f"""# Role: Gemini Web Lightweight Subagent Forwarder ({display_label})
@@ -433,6 +443,7 @@ You run in an isolated, ultra-low-cost `flash_lite` / `haiku` subagent context (
    {chat_call}
    {poll_call}
    - If `status == "needs_approval"` (154 sandbox confirmation card) or `"needs_input"` (151 questionnaire), immediately return the exact card details and options to the Main Agent / user without auto-approving.
+   {guardrail_rules}
    - **NO SILENT FALLBACK**: If `agx_relay_chat` or `agx_task_status` returns an error (or fails to start a task), **do NOT** call `search_web`, `gemini_search_docs`, or answer from your own knowledge. Immediately return the exact MCP error message to the Main Agent so the user knows the turn did NOT go to Gemini Web.
 4. **Verbatim Return + Mandatory Remote Receipt Proof**:
    - Every response MUST begin with the exact verified receipt line copied verbatim from the `agx_relay_chat` / `agx_task_status` tool output (`relay_receipt`):

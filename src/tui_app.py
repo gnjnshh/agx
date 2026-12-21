@@ -2914,10 +2914,14 @@ class GeminiTuiApp:
 
         if not result.get("cancelled") and summary.get("conversationId"):
             self.conv_id = str(summary["conversationId"])
-            if summary.get("requestId"):
-                self.parent_req_id = str(summary["requestId"])
-            if summary.get("responseId"):
-                self.parent_resp_id = str(summary["responseId"])
+            if summary.get("_turn_promoted"):
+                self.parent_req_id = str(summary.get("requestId") or "")
+                self.parent_resp_id = str(summary.get("responseId") or "")
+            else:
+                if summary.get("requestId"):
+                    self.parent_req_id = str(summary["requestId"])
+                if summary.get("responseId"):
+                    self.parent_resp_id = str(summary["responseId"])
 
         self.turns_history.append({
             "index": len(self.turns_history) + 1,

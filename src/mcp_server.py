@@ -704,7 +704,15 @@ def _apply_task_to_relay_unlocked(rel: dict[str, Any], task: dict[str, Any]) -> 
         return False
     tid = str(task.get("task_id") or "")
     t_status = str(task.get("status") or "")
+    if t_status not in ("completed", "needs_input", "needs_approval"):
+        return False
+    if rel.get("last_task_id") and tid and str(rel["last_task_id"]) != tid:
+        return False
     rounds_len = len(task.get("rounds") or [])
+    if rel.get("last_task_id") and tid and str(rel["last_task_id"]) == tid:
+        prev_rounds = int(rel.get("last_synced_rounds") or 0)
+        if rounds_len < prev_rounds:
+            return False
     marker = f"{tid}:{rounds_len}:{t_status}" if tid else ""
     changed = False
     if task.get("conversation_id") and rel.get("conversation_id") != str(task["conversation_id"]):
@@ -722,9 +730,10 @@ def _apply_task_to_relay_unlocked(rel: dict[str, Any], task: dict[str, Any]) -> 
     if task.get("account_name") and rel.get("account_name") != str(task["account_name"]):
         rel["account_name"] = str(task["account_name"])
         changed = True
-    if marker and rel.get("last_synced_marker") != marker and t_status in ("completed", "needs_input", "needs_approval"):
+    if marker and rel.get("last_synced_marker") != marker:
         rel["turn_count"] = int(rel.get("turn_count") or 0) + 1
         rel["last_synced_marker"] = marker
+        rel["last_synced_rounds"] = rounds_len
         changed = True
     return changed
 
@@ -856,41 +865,48 @@ def _get_win32_process_create_time(pid: int) -> int:
         return 0
 
 
+def _is_win32_pid_match(pid: int, expected_create_time: int = 0) -> bool:
+    """校验 Windows 进程存活且创建时间匹配（防止 OS PID 复用误判）。"""
+    if sys.platform != "win32" or not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        open_proc = kernel32.OpenProcess
+        open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        open_proc.restype = wintypes.HANDLE
+        get_exit = kernel32.GetExitCodeProcess
+        get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        get_exit.restype = wintypes.BOOL
+        close_h = kernel32.CloseHandle
+        close_h.argtypes = [wintypes.HANDLE]
+        close_h.restype = wintypes.BOOL
+
+        handle = open_proc(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not get_exit(handle, ctypes.byref(exit_code)) or int(exit_code.value) != 259:
+                return False
+        finally:
+            close_h(handle)
+        if expected_create_time <= 0:
+            return False
+        actual_ct = _get_win32_process_create_time(pid)
+        return actual_ct > 0 and actual_ct == int(expected_create_time)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_expected_worker_alive(pid: int, task_id: str, expected_create_time: int = 0) -> bool:
     """校验 PID 存活且对应当前 task_id 的 _mcp-worker（防止 OS PID 复用误判/误杀）。"""
     if not isinstance(pid, int) or pid <= 1:
         return False
     if sys.platform == "win32":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.windll.kernel32
-            open_proc = kernel32.OpenProcess
-            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            open_proc.restype = wintypes.HANDLE
-            get_exit = kernel32.GetExitCodeProcess
-            get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            get_exit.restype = wintypes.BOOL
-            close_h = kernel32.CloseHandle
-            close_h.argtypes = [wintypes.HANDLE]
-            close_h.restype = wintypes.BOOL
-
-            handle = open_proc(0x1000, False, int(pid))
-            if not handle:
-                return False
-            try:
-                exit_code = wintypes.DWORD(0)
-                if not get_exit(handle, ctypes.byref(exit_code)) or int(exit_code.value) != 259:
-                    return False
-            finally:
-                close_h(handle)
-            if expected_create_time <= 0:
-                return False
-            actual_ct = _get_win32_process_create_time(pid)
-            return actual_ct > 0 and actual_ct == int(expected_create_time)
-        except Exception:  # noqa: BLE001
-            return False
+        return _is_win32_pid_match(pid, expected_create_time)
     alive, cmd = ga.inspect_posix_pid(pid)
     if not alive or not cmd:
         return False
@@ -906,9 +922,15 @@ def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, An
     started_ts = float(task.get("round_started_ts") or 0.0)
     if _is_inproc_worker_alive(task_id, str(task.get("worker_token") or "")):
         return task
+    worker_mode = str(task.get("worker_mode") or "").strip().lower()
     # 给刚拉起的子进程短暂宽限期（2 秒），避免 spawn 瞬间误判
-    if pid > 1 and pid != os.getpid() and _is_expected_worker_alive(pid, task_id, w_ct):
-        return task
+    if pid > 1 and pid != os.getpid():
+        if worker_mode == "inproc":
+            # 跨进程检查另一 MCP 进程的进程内线程：Windows 校验 PID + 创建时间，POSIX 校验宿主 PID 存活（避免因命令行不含 _mcp-worker 而误判）
+            if _is_win32_pid_match(pid, w_ct) if sys.platform == "win32" else ga.inspect_posix_pid(pid)[0]:
+                return task
+        elif _is_expected_worker_alive(pid, task_id, w_ct):
+            return task
     if started_ts > 0 and (time.time() - started_ts) < 2.0:
         return task
     tail = ""
@@ -1261,10 +1283,14 @@ def _execute_task_round(
                 return 0
             if summary.get("conversationId"):
                 cur["conversation_id"] = str(summary["conversationId"])
-            if summary.get("requestId"):
-                cur["parent_request_id"] = str(summary["requestId"])
-            if summary.get("responseId"):
-                cur["parent_response_id"] = str(summary["responseId"])
+            if summary.get("_turn_promoted"):
+                cur["parent_request_id"] = str(summary.get("requestId") or "")
+                cur["parent_response_id"] = str(summary.get("responseId") or "")
+            else:
+                if summary.get("requestId"):
+                    cur["parent_request_id"] = str(summary["requestId"])
+                if summary.get("responseId"):
+                    cur["parent_response_id"] = str(summary["responseId"])
             if result.get("account_name"):
                 cur["account_name"] = str(result["account_name"])
             cur["status"] = final_status
@@ -1297,7 +1323,10 @@ def _execute_task_round(
             })
             cur["rounds"] = rounds[-20:]
             _write_task_unlocked(tid, cur)
-        _sync_relay_from_completed_task(cur)
+        try:
+            _sync_relay_from_completed_task(cur)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc(file=sys.stderr)
         return 0 if ok else 1
     except Exception as exc:  # noqa: BLE001
         err_detail = _redact_diagnostic(f"{type(exc).__name__}: {exc}")
@@ -1375,7 +1404,13 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
     disp = str(task.get("display_text") or task.get("text") or "")
     truncated = False
     if max_text_chars > 0 and len(disp) > max_text_chars:
-        trunc_note = i18n.tr(f"... (共 {len(disp)} 字符，已截断；可用 agx_conversation_read 或调大 max_text_chars 查看)")
+        tid_hint = str(task.get("task_id") or "")
+        if tid_hint:
+            trunc_note = i18n.tr(
+                f"... (共 {len(disp)} 字符，已截断；请调用 agx_task_status(task_id='{tid_hint}', wait_seconds=0, max_text_chars=60000) 获取完整内容，勿重复发送消息)"
+            )
+        else:
+            trunc_note = i18n.tr(f"... (共 {len(disp)} 字符，已截断；请调大 max_text_chars 查看)")
         disp = disp[:max_text_chars] + "\n" + trunc_note
         truncated = True
     pending_req = task.get("pending_request") or {}
@@ -1591,7 +1626,7 @@ def _tool_conversation_read(args: dict[str, Any]) -> dict[str, Any]:
     if not state.get("logged_in"):
         raise RuntimeError(i18n.tr("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。"))
     limit = max(1, min(int(args.get("limit", 8) or 8), 20))
-    max_chars = max(200, min(int(args.get("max_chars_per_turn", 4000) or 4000), 30000))
+    max_chars = max(200, min(int(args.get("max_chars_per_turn", 16000) or 16000), 60000))
     include_thoughts = bool(args.get("include_thoughts", False))
 
     resolved = isup.resolve_conversation_target(target, state, cookie_str, load_turns=True, history_limit=limit)
@@ -1605,6 +1640,7 @@ def _tool_conversation_read(args: dict[str, Any]) -> dict[str, Any]:
             "response_id": t.get("responseId") or "",
             "user_text": u_txt[:max_chars],
             "assistant_text": a_txt[:max_chars],
+            "assistant_total_chars": len(a_txt),
             "assistant_truncated": len(a_txt) > max_chars,
             "code_blocks": ga.extract_code_blocks(str(t.get("assistant_text") or "")),
             "interactive_prompts": list(t.get("interactive_prompts") or []),
@@ -1685,6 +1721,11 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     with _task_flock(task_id):
         _write_task_unlocked(task_id, task_doc)
         pid = _spawn_detached_worker(task_id, worker_token)
+        task_doc["worker_mode"] = (
+            "subprocess"
+            if os.environ.get("AGX_MCP_DETACHED_WORKER", "").strip().lower() in ("1", "true", "yes")
+            else "inproc"
+        )
         task_doc["worker_pid"] = pid
         task_doc["worker_create_time"] = _get_win32_process_create_time(pid)
         _write_task_unlocked(task_id, task_doc)
@@ -1839,6 +1880,11 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
         }
         _write_task_unlocked(tid, task)
         pid = _spawn_detached_worker(tid, worker_token)
+        task["worker_mode"] = (
+            "subprocess"
+            if os.environ.get("AGX_MCP_DETACHED_WORKER", "").strip().lower() in ("1", "true", "yes")
+            else "inproc"
+        )
         task["worker_pid"] = pid
         task["worker_create_time"] = _get_win32_process_create_time(pid)
         _write_task_unlocked(tid, task)
@@ -2056,6 +2102,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
             rel["conversation_id"] = str(resolved_bind["conversation_id"])
             rel["parent_request_id"] = str(resolved_bind.get("parent_request_id") or "")
             rel["parent_response_id"] = str(resolved_bind.get("parent_response_id") or "")
+            rel["account_name"] = ""
             rel["last_task_id"] = ""
             rel["last_synced_marker"] = ""
             rel["turn_count"] = 0
@@ -2123,6 +2170,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
     enable_hook = args.get("relay_enabled")
     def_to = ga._get_effective_stream_timeout()
     max_wait = _get_max_wait_seconds()
+    max_text_chars = max(500, min(int(args.get("max_text_chars", 24000) or 24000), 60000))
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
     wait_s = max(0.0, min(float(args.get("wait_seconds", max_wait) if args.get("wait_seconds") is not None else max_wait), max_wait))
 
@@ -2141,7 +2189,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
                     if p_status == "running":
                         raise RuntimeError(
                             i18n.tr(
-                                f"当前会话上一轮任务 ({prev_tid}) 仍在云端运行中；请调用 agx_task_status(task_id='{prev_tid}', wait_seconds={int(max_wait)}) 等待结果，或调用 agx_task_cancel 终止后再发新消息。"
+                                f"当前会话上一轮任务 ({prev_tid}) 仍在云端运行中；请持续调用 agx_task_status(task_id='{prev_tid}', wait_seconds={int(max_wait)}, max_text_chars=60000) 等待其完成（勿擅自取消或重发）。"
                             )
                         )
                     if p_status in ("needs_approval", "needs_input"):
@@ -2169,6 +2217,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
             rel["conversation_id"] = str(resolved_bind["conversation_id"])
             rel["parent_request_id"] = str(resolved_bind.get("parent_request_id") or "")
             rel["parent_response_id"] = str(resolved_bind.get("parent_response_id") or "")
+            rel["account_name"] = ""
             rel["last_task_id"] = ""
             rel["last_synced_marker"] = ""
             rel["turn_count"] = 0
@@ -2259,6 +2308,11 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
         with _task_flock(task_id):
             _write_task_unlocked(task_id, task_doc)
             pid = _spawn_detached_worker(task_id, worker_token)
+            task_doc["worker_mode"] = (
+                "subprocess"
+                if os.environ.get("AGX_MCP_DETACHED_WORKER", "").strip().lower() in ("1", "true", "yes")
+                else "inproc"
+            )
             task_doc["worker_pid"] = pid
             task_doc["worker_create_time"] = _get_win32_process_create_time(pid)
             _write_task_unlocked(task_id, task_doc)
@@ -2269,7 +2323,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
     if wait_s > 0:
         task_doc = _wait_task_briefly(task_id, wait_s)
 
-    view = _public_task_view(task_doc)
+    view = _public_task_view(task_doc, max_text_chars=max_text_chars)
     view["session_key"] = sk
     view["selected_model"] = eff_model
     view["selected_effort"] = eff_effort
@@ -2281,37 +2335,54 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
 def _tool_task_cancel(args: dict[str, Any]) -> dict[str, Any]:
     tid = _validate_task_id(str(args.get("task_id") or ""))
     killed = False
+    already_terminal = False
+    terminal_status = ""
+    terminal_task: dict[str, Any] | None = None
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
         if task is None:
             raise ValueError(i18n.tr(f"未找到任务: {tid}"))
-        pid = int(task.get("worker_pid") or 0)
-        w_ct = int(task.get("worker_create_time") or 0)
-        tok = str(task.get("worker_token") or "")
-        with _INPROC_TASKS_LOCK:
-            inproc = _INPROC_TASKS.get(tid)
-            if inproc is not None and inproc.get("token") == tok and not inproc["done"].is_set():
-                inproc["cancel"].set()
-                killed = True
-        if not killed and pid > 1 and pid != os.getpid() and _is_expected_worker_alive(pid, tid, w_ct):
-            try:
-                if hasattr(os, "getpgid"):
-                    pgid = os.getpgid(pid)
-                    if pgid == pid and pgid != os.getpgrp():
-                        os.killpg(pgid, signal.SIGTERM)
+        cur_status = str(task.get("status") or "")
+        if cur_status != "running":
+            already_terminal = True
+            terminal_status = cur_status
+            if cur_status in ("completed", "needs_input", "needs_approval"):
+                terminal_task = dict(task)
+        else:
+            pid = int(task.get("worker_pid") or 0)
+            w_ct = int(task.get("worker_create_time") or 0)
+            tok = str(task.get("worker_token") or "")
+            with _INPROC_TASKS_LOCK:
+                inproc = _INPROC_TASKS.get(tid)
+                if inproc is not None and inproc.get("token") == tok and not inproc["done"].is_set():
+                    inproc["cancel"].set()
+                    killed = True
+            if not killed and pid > 1 and pid != os.getpid() and _is_expected_worker_alive(pid, tid, w_ct):
+                try:
+                    if hasattr(os, "getpgid"):
+                        pgid = os.getpgid(pid)
+                        if pgid == pid and pgid != os.getpgrp():
+                            os.killpg(pgid, signal.SIGTERM)
+                        else:
+                            os.kill(pid, signal.SIGTERM)
                     else:
                         os.kill(pid, signal.SIGTERM)
-                else:
-                    os.kill(pid, signal.SIGTERM)
-                killed = True
-            except OSError:
-                pass
-        task["status"] = "cancelled"
-        task["worker_pid"] = 0
-        task["worker_create_time"] = 0
-        task["worker_token"] = uuid.uuid4().hex  # 使旧 Worker 后续写回失效
-        task["updated_at"] = _utc_now_iso()
-        _write_task_unlocked(tid, task)
+                    killed = True
+                except OSError:
+                    pass
+            task["status"] = "cancelled"
+            task["worker_pid"] = 0
+            task["worker_create_time"] = 0
+            task["worker_token"] = uuid.uuid4().hex  # 使旧 Worker 后续写回失效
+            task["updated_at"] = _utc_now_iso()
+            _write_task_unlocked(tid, task)
+    if already_terminal:
+        if terminal_task is not None:
+            try:
+                _sync_relay_from_completed_task(terminal_task)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc(file=sys.stderr)
+        return {"task_id": tid, "status": terminal_status, "already_terminal": True, "signal_sent": False}
     return {"task_id": tid, "status": "cancelled", "signal_sent": killed}
 
 
@@ -2351,7 +2422,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "conversation": {"type": "string", "description": "必填：会话 ID（c_xxx）、gemini.google.com 会话链接或 share.gemini.google 分享短链"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8, "description": "拉取最近轮数"},
-                "max_chars_per_turn": {"type": "integer", "minimum": 200, "maximum": 30000, "default": 4000, "description": "每轮正文最大返回字符数"},
+                "max_chars_per_turn": {"type": "integer", "minimum": 200, "maximum": 60000, "default": 16000, "description": "每轮正文最大返回字符数"},
                 "include_thoughts": {"type": "boolean", "default": False, "description": "是否返回思考过程摘要"},
             },
             "required": ["conversation"],
@@ -2452,7 +2523,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_relay_chat",
-        "description": "主 Agent 透明上下文转发专用入口：自动按 session_key 持久化绑定并接续同一条 Gemini Web 远端会话上下文，使用 agx_mcp_model 选定的模型与思考强度执行对话（默认等待最多 25 秒返回结果；超长思考任务返回 running 与 task_id 供 agx_task_status 续查）。",
+        "description": "主 Agent 透明上下文转发专用入口：自动按 session_key 持久化绑定并接续同一条 Gemini Web 远端会话上下文，使用 agx_mcp_model 选定的模型与思考强度执行对话（默认等待最多 45 秒返回结果；超长思考任务返回 running 与 task_id 供 agx_task_status 续查）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2470,6 +2541,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "reset_context": {"type": "boolean", "default": False, "description": "可选：重置远端上下文并开启全新会话"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台流式空闲超时秒数"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 45, "description": "同步等待秒数（默认 45s，可通过 AGX_MCP_MAX_WAIT_SECONDS 调至 90s，短中任务单次调用直出回复）"},
+                "max_text_chars": {"type": "integer", "minimum": 500, "maximum": 60000, "default": 24000, "description": "返回正文最大字符数"},
             },
             "required": ["prompt"],
             "additionalProperties": False,
