@@ -1224,11 +1224,22 @@ def _execute_task_round(
                     cur["updated_at"] = _utc_now_iso()
                     _write_task_unlocked(tid, cur)
 
+        attach_paths = list(req_cfg.get("attachments") or [])
+        media_items = None
+        if attach_paths:
+            import media_guard as _mg
+
+            media_items = _mg.load_media_items(
+                attach_paths,
+                allow_private_dirs=bool(req_cfg.get("allow_private_dirs", False)),
+            )
+
         result = ga.stream_gemini_turn_pooled(
             prompt_text,
             state,
             cookie_str,
             preferred_account=eff_pref_acct,
+            media_items=media_items or None,
             model=req_cfg.get("model") or None,
             effort=req_cfg.get("effort") or None,
             transport=req_cfg.get("transport") or None,
@@ -1685,6 +1696,12 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
     wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), _get_max_wait_seconds()))
     conv_target = str(args.get("conversation") or "").strip()
+    attach_paths = [str(x).strip() for x in (args.get("attachments") or []) if str(x).strip()]
+    allow_priv = bool(args.get("allow_private_dirs", False))
+    if attach_paths:
+        import media_guard as _mg
+
+        _mg.validate_media_paths(attach_paths, allow_private_dirs=allow_priv)
 
     task_id = f"gt_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     worker_token = uuid.uuid4().hex
@@ -1710,6 +1727,8 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
             "transport": transport_arg,
             "feature_mode": feature_arg,
             "timeout": timeout_s,
+            "attachments": attach_paths,
+            "allow_private_dirs": allow_priv,
         },
         "rounds": [],
         "live_thoughts": [],
@@ -2173,6 +2192,12 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
     max_text_chars = max(500, min(int(args.get("max_text_chars", 24000) or 24000), 60000))
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
     wait_s = max(0.0, min(float(args.get("wait_seconds", max_wait) if args.get("wait_seconds") is not None else max_wait), max_wait))
+    attach_paths = [str(x).strip() for x in (args.get("attachments") or []) if str(x).strip()]
+    allow_priv = bool(args.get("allow_private_dirs", False))
+    if attach_paths:
+        import media_guard as _mg
+
+        _mg.validate_media_paths(attach_paths, allow_private_dirs=allow_priv)
 
     with _relay_flock(raw_sk) as sk:
         rel = _read_relay_unlocked(sk)
@@ -2297,6 +2322,8 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
                 "transport": None,
                 "feature_mode": raw_feature,
                 "timeout": timeout_s,
+                "attachments": attach_paths,
+                "allow_private_dirs": allow_priv,
             },
             "rounds": [],
             "live_thoughts": [],
@@ -2444,6 +2471,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：传输通道"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台任务流式空闲超时秒数（默认 600，持续收到思考或正文期间自动续期）"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 0, "description": "可选：启动后短暂等待秒数（0 表示立即异步返回，>0 可让短任务一次拿结果）"},
+                "attachments": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "description": "Optional: absolute paths to PNG/JPEG/WEBP/PDF attachments (<=20 MiB each, max 5)."},
+                "allow_private_dirs": {"type": "boolean", "default": False, "description": "Optional: allow attachment paths inside Downloads/Desktop/Documents."},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -2542,6 +2571,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台流式空闲超时秒数"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 90, "default": 45, "description": "同步等待秒数（默认 45s，可通过 AGX_MCP_MAX_WAIT_SECONDS 调至 90s，短中任务单次调用直出回复）"},
                 "max_text_chars": {"type": "integer", "minimum": 500, "maximum": 60000, "default": 24000, "description": "返回正文最大字符数"},
+                "attachments": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "description": "Optional: absolute paths to PNG/JPEG/WEBP/PDF attachments (<=20 MiB each, max 5)."},
+                "allow_private_dirs": {"type": "boolean", "default": False, "description": "Optional: allow attachment paths inside Downloads/Desktop/Documents."},
             },
             "required": ["prompt"],
             "additionalProperties": False,

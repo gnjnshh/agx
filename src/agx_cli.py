@@ -85,7 +85,7 @@ import i18n
 
 
 def _tighten_win32_user_acl(path: Path) -> None:
-    """仅在 Windows 下通过 icacls 收紧配置目录与密钥文件的 NTFS ACL 为当前用户独享访问（PR #9：限定 USERDOMAIN 防止同名主机账户误锁）。"""
+    """仅在 Windows 下通过 icacls 收紧配置目录与密钥文件的 NTFS ACL 为当前用户、SYSTEM 与 Administrators 访问（保留 Chrome os_crypt / ElevationService 兼容性）。"""
     if sys.platform != "win32":
         return
     user = os.environ.get("USERNAME", "").strip()
@@ -95,9 +95,19 @@ def _tighten_win32_user_acl(path: Path) -> None:
     principal = f"{domain}\\{user}" if domain and "\\" not in user else user
     try:
         is_dir = path.is_dir()
-        grant_spec = f"{principal}:(OI)(CI)F" if is_dir else f"{principal}:F"
+        suffix = ":(OI)(CI)F" if is_dir else ":F"
         subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", grant_spec],
+            [
+                "icacls",
+                str(path),
+                "/inheritance:r",
+                "/grant:r",
+                f"{principal}{suffix}",
+                "/grant:r",
+                f"*S-1-5-18{suffix}",
+                "/grant:r",
+                f"*S-1-5-32-544{suffix}",
+            ],
             capture_output=True,
             timeout=5,
             check=False,
@@ -9162,14 +9172,29 @@ def cmd_chat(args: argparse.Namespace) -> int:
         print(pal.error(f"读取 @file 附件失败: {exc}"), file=sys.stderr)
         return 1
 
+    explicit_attach = list(getattr(args, "attach", None) or [])
+    if explicit_attach:
+        try:
+            import media_guard as _mg
+
+            cli_media = _mg.load_media_items(
+                explicit_attach,
+                allow_private_dirs=bool(getattr(args, "allow_private_dirs", False)),
+            )
+            media_files.extend(cli_media)
+        except Exception as exc:  # noqa: BLE001
+            print(pal.error(f"Invalid --attach media: {exc}"), file=sys.stderr)
+            return 1
+
     attachments: list[dict[str, Any]] = []
-    if media_files and not is_structured_out:
+    if media_files:
         while True:
             try:
                 attachments = upload_media_attachments(media_files, state, cookie_str)
                 cookie_str = str(state.get("_refreshed_cookie") or cookie_str)
-                names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in media_files)
-                print(pal.meta(f"已上传媒体附件: {names}"), flush=True)
+                if not is_structured_out:
+                    names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in media_files)
+                    print(pal.meta(f"已上传媒体附件: {names}"), flush=True)
                 break
             except ScottyUploadError as exc:
                 can_fo, reason = _ap.classify_failover_error(scotty_status=exc.status_code)
@@ -10934,6 +10959,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--show-thoughts", action="store_true", help="实时展示模型思考过程摘要")
     p_chat.add_argument("-i", "--interactive", action="store_true", help="进入全屏交互 TUI（非 TTY 自动回退行式交互）")
     p_chat.add_argument("--classic", "--no-tui", dest="classic", action="store_true", help="配合 -i 强制使用经典行式 REPL")
+    p_chat.add_argument(
+        "--attach",
+        action="append",
+        default=[],
+        help="Absolute path to PNG/JPEG/WEBP/PDF attachment (<=20 MiB, max 5, repeatable)",
+    )
+    p_chat.add_argument(
+        "--allow-private-dirs",
+        action="store_true",
+        help="Allow --attach paths inside Downloads/Desktop/Documents",
+    )
     _add_chat_runtime_options(p_chat)
     p_chat.set_defaults(func=cmd_chat)
 

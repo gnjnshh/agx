@@ -908,7 +908,12 @@ def _attach_win32_browser_job(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
-def _close_win32_browser_job(proc: subprocess.Popen[Any], *, force_terminate: bool) -> bool:
+def _close_win32_browser_job(
+    proc: subprocess.Popen[Any],
+    *,
+    force_terminate: bool,
+    grace_timeout: float = 2.0,
+) -> bool:
     """回收 Windows Job Object 内全部浏览器子孙进程并阻塞等待 ActiveProcesses 归零（NTFS 文件句柄 100% 释放）。"""
     raw_job = getattr(proc, "_agx_win_job", 0)
     if not raw_job:
@@ -954,14 +959,15 @@ def _close_win32_browser_job(proc: subprocess.Popen[Any], *, force_terminate: bo
                 term_job(h_job, 1)
                 terminated = True
             t0 = time.monotonic()
-            deadline = t0 + 3.0
+            grace_s = max(0.0, float(grace_timeout))
+            deadline = t0 + max(3.0, grace_s + 1.5)
             acct = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
             while time.monotonic() < deadline:
                 if not query_job(h_job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None):
                     break
                 if int(acct.ActiveProcesses) == 0:
                     break
-                if not terminated and (time.monotonic() - t0) >= 0.25:
+                if not terminated and (time.monotonic() - t0) >= grace_s:
                     term_job(h_job, 1)
                     terminated = True
                 time.sleep(0.015)
@@ -1009,20 +1015,36 @@ def _terminate_browser_process(
     if proc is None:
         return
 
-    # 真实浏览器收到 Browser.close 后需约 30~300ms 将 Network Service 内存 Cookie 刷入 SQLite；
-    # 若立即发送 SIGTERM 会腰斩 Linux Chromium 的异步 FlushStore 导致新登录/轮换 Cookie 丢失。
+    has_win_job = bool(
+        sys.platform == "win32"
+        and type(proc) is subprocess.Popen
+        and getattr(proc, "_agx_win_job", 0)
+    )
+    # 真实浏览器收到 Browser.close 后需约 30~1500ms 将 Network Service 内存 Cookie 刷入 SQLite；
+    # 若立即发送 SIGTERM/TerminateJobObject 会腰斩异步 FlushStore 导致新登录/轮换 Cookie 丢失。
+    # Windows Chrome 159 启动器进程会在 ~0.1s 以 returncode=0 退出，因此挂载了 Job Object 时
+    # 交由 _close_win32_browser_job 等待 ActiveProcesses == 0（最多 2.0s），而非提前 break。
     if browser_close_sent and type(proc) is subprocess.Popen:
-        grace_deadline = time.monotonic() + 1.5
-        while time.monotonic() < grace_deadline:
-            if proc.poll() is not None:
-                break
-            time.sleep(0.02)
+        if not has_win_job:
+            grace_deadline = time.monotonic() + 1.5
+            while time.monotonic() < grace_deadline:
+                rc = proc.poll()
+                if rc is not None and not (sys.platform == "win32" and rc == 0):
+                    break
+                time.sleep(0.02)
 
     # Windows 下优先通过内核 Job Object 同步回收全部子孙进程并等待 ActiveProcesses == 0，
     # 彻底消除 TerminateProcess/taskkill 异步退出导致的 NTFS WinError 32 文件句柄占用。
     if sys.platform == "win32" and type(proc) is subprocess.Popen:
         still_running = proc.poll() is None
-        job_handled = _close_win32_browser_job(proc, force_terminate=still_running)
+        if browser_close_sent and has_win_job:
+            job_handled = _close_win32_browser_job(proc, force_terminate=False, grace_timeout=2.0)
+        else:
+            job_handled = _close_win32_browser_job(
+                proc,
+                force_terminate=still_running,
+                grace_timeout=0.25,
+            )
         if not job_handled and still_running:
             try:
                 subprocess.run(

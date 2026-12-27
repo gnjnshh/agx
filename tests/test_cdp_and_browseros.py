@@ -1004,6 +1004,28 @@ class BrowserOsAndUserConfigTests(unittest.TestCase):
             self.assertEqual(unlink_attempts, 2)
             self.assertFalse(err_f.exists())
 
+    def test_win32_terminate_waits_on_job_object_after_browser_close_on_exit0(self) -> None:
+        # Chrome 159 launcher exits with returncode=0 early while children live in the Job Object.
+        launcher = subprocess.Popen(
+            [sys.executable, "-c", "pass"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        launcher.wait(timeout=5)
+        self.assertEqual(launcher.returncode, 0)
+        setattr(launcher, "_agx_win_job", 12345)
+        fake_ws = mock.MagicMock()
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(cdp, "_close_win32_browser_job", return_value=True) as m_close_job,
+        ):
+            cdp._terminate_browser_process(launcher, ws=fake_ws)
+
+        fake_ws.call.assert_called_once_with("Browser.close", {}, timeout=1.5)
+        fake_ws.close.assert_called_once()
+        m_close_job.assert_called_once_with(launcher, force_terminate=False, grace_timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

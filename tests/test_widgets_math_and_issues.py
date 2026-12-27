@@ -295,7 +295,12 @@ class TestGitHubPrsAndIssuesFixes(unittest.TestCase):
                 ga._tighten_win32_user_acl(f_path)
                 self.assertEqual(m_run.call_count, 2)
                 self.assertIn("MONET\\monet:(OI)(CI)F", m_run.call_args_list[0].args[0])
+                self.assertIn("*S-1-5-18:(OI)(CI)F", m_run.call_args_list[0].args[0])
+                self.assertIn("*S-1-5-32-544:(OI)(CI)F", m_run.call_args_list[0].args[0])
+                self.assertIn("/inheritance:r", m_run.call_args_list[0].args[0])
                 self.assertIn("MONET\\monet:F", m_run.call_args_list[1].args[0])
+                self.assertIn("*S-1-5-18:F", m_run.call_args_list[1].args[0])
+                self.assertIn("*S-1-5-32-544:F", m_run.call_args_list[1].args[0])
 
     def test_pr14_issue15_strips_markdown_autolinks_in_tool_arguments(self) -> None:
         raw_payload = json.dumps({

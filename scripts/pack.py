@@ -36,6 +36,7 @@ MODULES = (
     "mcp_http.py",
     "mcp_relay_agent.py",
     "mcp_server.py",
+    "media_guard.py",
     "model_bridge.py",
     "svg_render.py",
     "tui_app.py",
